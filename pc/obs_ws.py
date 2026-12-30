@@ -192,7 +192,7 @@ def add_phone_source(srt_url, password=""):
 # ---------- Синхронизация голоса ----------
 
 def png_luma(data):
-    """Средняя яркость картинки PNG (0–255). Свой мини-декодер, без сторонних библиотек."""
+    """Средняя и максимальная яркость картинки PNG (0–255). Свой мини-декодер, без сторонних библиотек."""
     import zlib
     if data[:8] != b"\x89PNG\r\n\x1a\n":
         raise ObsError("OBS вернул не PNG")
@@ -214,7 +214,7 @@ def png_luma(data):
     raw = zlib.decompress(idat)
     stride = width * bpp
     prev = bytearray(stride)
-    total, i = 0, 0
+    total, peak, i = 0, 0, 0
     for _ in range(height):
         f = raw[i]
         line = bytearray(raw[i + 1:i + 1 + stride])
@@ -236,11 +236,24 @@ def png_luma(data):
                 line[x] = (line[x] + pred) & 0xFF
         for x in range(0, stride, bpp):
             if ctype in (2, 6):
-                total += (line[x] * 299 + line[x + 1] * 587 + line[x + 2] * 114) // 1000
+                y = (line[x] * 299 + line[x + 1] * 587 + line[x + 2] * 114) // 1000
             else:
-                total += line[x]
+                y = line[x]
+            total += y
+            peak = max(peak, y)
         prev = line
-    return total / max(1, width * height)
+    return total / max(1, width * height), peak
+
+
+# Чёрный кадр ищем по самой яркой точке, а не по средней яркости: в тёмной игре
+# средняя и так низкая, но интерфейс и надписи всё равно заметно светлее чёрного
+BLACK_PEAK = 32
+MIN_BASE_PEAK = 70
+
+
+def is_signal(mean, peak, base_mean):
+    """Кадр замера: чёрный, а у старых версий приложения на телефоне — белый."""
+    return peak <= BLACK_PEAK or (mean > 215 and mean > base_mean + 60)
 
 
 MIC_KINDS = ("wasapi_input_capture", "coreaudio_input_capture", "pulse_input_capture")
@@ -265,10 +278,48 @@ def _luma(obs, name):
     return png_luma(base64.b64decode(shot.split(",", 1)[1]))
 
 
+AGREE_MS = 80        # два замера ближе этого — считаем, что задержка найдена
+MAX_SPREAD_MS = 200  # если даже лучшие два замера дальше друг от друга — результату нельзя верить
+
+
+def _measure_once(obs, source, send_flash):
+    """Одно затемнение: через сколько мс оно появилось в OBS."""
+    shots = [_luma(obs, source) for _ in range(3)]
+    base = sum(mean for mean, _ in shots) / 3
+    if min(peak for _, peak in shots) < MIN_BASE_PEAK:
+        raise ObsError("Картинка слишком тёмная для замера — открой лобби или меню игры")
+    t0 = time.perf_counter()
+    send_flash()
+    found = None
+    while time.perf_counter() - t0 < 8:
+        t1 = time.perf_counter()
+        mean, peak = _luma(obs, source)
+        t2 = time.perf_counter()
+        if is_signal(mean, peak, base):
+            if found is None:
+                # Кадр сделан где-то во время запроса — берём середину
+                found = ((t1 + t2) / 2 - t0) * 1000
+        elif found is not None:
+            break   # картинка вернулась — можно мерить дальше, не выжидая лишнего
+    if found is None:
+        raise ObsError("Не увидел сигнал с телефона. Стрим идёт? Открыта игра (а не заставка)?")
+    return found
+
+
+def _set_mic_offset(obs, offset):
+    mics = _mic_names(obs)
+    if not mics:
+        raise ObsError("В OBS не найден микрофон — добавь его как источник «Захват входного аудиопотока»")
+    for name in mics:
+        obs.request("SetInputAudioSyncOffset", {"inputName": name, "inputAudioSyncOffset": offset})
+    return mics
+
+
 def measure_and_sync(send_flash, password="", tries=3, log=lambda m: None):
     """
     Меряет, на сколько картинка с телефона приходит позже, и ставит этот сдвиг микрофонам в OBS.
-    send_flash() просит телефон на полсекунды сделать картинку стрима белой.
+    send_flash() просит телефон на долю секунды сделать картинку стрима чёрной.
+    Обычно хватает двух замеров; третий нужен, только если первые два не совпали.
     Возвращает (задержка в мс, список микрофонов).
     """
     obs = ObsClient(password=password)
@@ -277,38 +328,57 @@ def measure_and_sync(send_flash, password="", tries=3, log=lambda m: None):
         source = find_phone_source(obs)
         if not source:
             raise ObsError("В OBS нет источника телефона — сначала нажми «Добавить телефон в OBS»")
-        mics = _mic_names(obs)
-        if not mics:
+        if not _mic_names(obs):
             raise ObsError("В OBS не найден микрофон — добавь его как источник «Захват входного аудиопотока»")
 
         results = []
         for attempt in range(tries):
-            log(f"Замер {attempt + 1} из {tries}…")
-            base = sum(_luma(obs, source) for _ in range(3)) / 3
-            if base > 200:
-                raise ObsError("Картинка слишком светлая для замера — открой в игре тёмный экран")
-            t0 = time.perf_counter()
-            send_flash()
-            found = None
-            while time.perf_counter() - t0 < 8:
-                t1 = time.perf_counter()
-                lum = _luma(obs, source)
-                t2 = time.perf_counter()
-                if lum > 215 and lum > base + 60:
-                    # Кадр сделан где-то во время запроса — берём середину
-                    found = ((t1 + t2) / 2 - t0) * 1000
+            log(f"Замер {attempt + 1}…")
+            results.append(_measure_once(obs, source, send_flash))
+            results.sort()
+            pairs = list(zip(results, results[1:]))
+            if pairs:
+                a, b = min(pairs, key=lambda p: p[1] - p[0])
+                if b - a <= AGREE_MS:
                     break
-            if found is None:
-                raise ObsError("Не увидел сигнал с телефона. Стрим идёт? Открыта игра (а не заставка)?")
-            results.append(found)
-            time.sleep(1.5)   # дать белому кадру пропасть
+            time.sleep(0.2)
+        if b - a > MAX_SPREAD_MS:
+            raise ObsError("Замеры не совпали — сеть скачет. Попробуй ещё раз в лобби игры")
+        offset = max(0, min(20000, int(round((a + b) / 2))))
+        return offset, _set_mic_offset(obs, offset)
+    finally:
+        obs.close()
 
-        results.sort()
-        delay = int(round(results[len(results) // 2]))
-        offset = max(0, min(20000, delay))
-        for name in mics:
-            obs.request("SetInputAudioSyncOffset", {"inputName": name, "inputAudioSyncOffset": offset})
-        return offset, mics
+
+def apply_saved_sync(offset, password=""):
+    """Ставит микрофонам уже известную задержку — без замера и затемнений."""
+    obs = ObsClient(password=password)
+    try:
+        obs.connect()
+        return offset, _set_mic_offset(obs, offset)
+    finally:
+        obs.close()
+
+
+# ---------- Картинка в TikTok LIVE Studio ----------
+
+def toggle_virtual_camera(password=""):
+    """Включает или выключает виртуальную камеру OBS. Возвращает True, если теперь она включена."""
+    obs = ObsClient(password=password)
+    try:
+        obs.connect()
+        try:
+            active = obs.request("GetVirtualCamStatus").get("outputActive", False)
+        except ObsError:
+            raise ObsError("В OBS нет виртуальной камеры — переустанови OBS с сайта obsproject.com")
+        want = not active
+        obs.request("StartVirtualCam" if want else "StopVirtualCam")
+        # OBS отвечает раньше, чем камера реально включится, — проверяем
+        for _ in range(20):
+            if obs.request("GetVirtualCamStatus").get("outputActive", False) == want:
+                return want
+            time.sleep(0.15)
+        raise ObsError("OBS не смог " + ("включить" if want else "выключить") + " виртуальную камеру")
     finally:
         obs.close()
 

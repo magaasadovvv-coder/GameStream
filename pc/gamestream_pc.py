@@ -17,7 +17,8 @@ import time
 import tkinter as tk
 from tkinter import ttk
 
-from obs_ws import ObsError, add_phone_source, measure_and_sync, obs_running
+from obs_ws import (ObsError, add_phone_source, apply_saved_sync, measure_and_sync, obs_running,
+                    toggle_virtual_camera)
 
 import updater
 
@@ -56,7 +57,8 @@ def settings_folder():
 
 
 def load_settings():
-    defaults = {"password": "", "autostart": False, "open_obs": True, "auto_sync": True, "invites": []}
+    defaults = {"password": "", "autostart": False, "open_obs": True, "auto_sync": True, "invites": [],
+                "sync_offsets": {}}
     try:
         with open(settings_path(), encoding="utf-8") as f:
             defaults.update(json.load(f))
@@ -192,6 +194,7 @@ class PhoneWatcher:
         self.model = ""
         self.state = None
         self.last = 0.0
+        self.last_flash = 0.0
         self.stop_event = threading.Event()
         threading.Thread(target=self._listen, daemon=True).start()
         threading.Thread(target=self._timeout_loop, daemon=True).start()
@@ -234,8 +237,17 @@ class PhoneWatcher:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             s.sendto(f"GS_FLASH|{int(time.time() * 1000)}".encode(), (self.ip, COMMAND_PORT))
+            self.last_flash = time.time()
         finally:
             s.close()
+
+    def flash_wait(self):
+        """Сколько секунд подождать до нового замера: телефон не даёт затемнять картинку слишком часто."""
+        return max(0, int(self.last_flash + 21 - time.time()))
+
+    def link_key(self):
+        """Телефон + сеть: по Wi‑Fi и по USB задержка разная, поэтому храним её отдельно."""
+        return f"{self.model}|{(self.ip or '').rpartition('.')[0]}"
 
     def stop(self):
         self.stop_event.set()
@@ -308,17 +320,22 @@ class App:
         self.status = tk.Label(root, text="", fg=DIM, bg=BG, wraplength=490, justify="left", font=("Segoe UI", 10))
         self.status.pack(anchor="w", pady=(6, 0), **pad)
 
-        self.button(root, "👥 Ключи для друзей", self.open_invites).pack(fill="x", pady=(10, 0), ipady=4, **pad)
+        extra = tk.Frame(root, bg=BG)
+        extra.pack(fill="x", pady=(10, 0), **pad)
+        self.tiktok_btn = self.button(extra, "🎵 Картинка в TikTok", self.on_tiktok)
+        self.tiktok_btn.pack(side="left", fill="x", expand=True, ipady=4)
+        self.button(extra, "👥 Ключи для друзей", self.open_invites).pack(
+            side="left", fill="x", expand=True, ipady=4, padx=(8, 0))
 
         # Автоматизация
         tk.Label(root, text="Автоматически", fg=FG, bg=BG, font=("Segoe UI", 13, "bold")).pack(anchor="w", pady=(14, 2), **pad)
         self.var_autostart = self.check("Запускать вместе с Windows (свёрнутым)", "autostart", self.on_autostart)
         self.var_open_obs = self.check("Открывать OBS, когда телефон начинает стрим", "open_obs")
-        self.var_auto_sync = self.check("Синхронизировать голос при каждом старте стрима", "auto_sync")
+        self.var_auto_sync = self.check("Синхронизировать голос при старте стрима", "auto_sync")
         tk.Label(root, justify="left", wraplength=490, fg=DIM, bg=BG, font=("Segoe UI", 9), text=(
-            "Синхронизация: телефон на долю секунды делает картинку стрима белой (на экране телефона "
-            "этого не видно), программа замечает это в OBS, меряет задержку и ставит такой же сдвиг "
-            "микрофону. Лучше делать в лобби игры, а не во время боя."
+            "В первый раз картинка стрима 2–3 раза на миг темнеет (на экране телефона этого не видно): "
+            "так программа меряет задержку. Дальше она помнит её и ставит сама, без затемнений. "
+            "Голос разошёлся с игрой — нажми «Синхронизировать голос» в лобби."
         )).pack(anchor="w", pady=(4, 0), **pad)
 
         # Ручной вариант
@@ -417,6 +434,12 @@ class App:
             if self.synced_this_session:
                 return
             self.synced_this_session = True   # один раз за стрим, даже если замер не удался
+        key = self.phone.link_key()
+        saved = self.settings["sync_offsets"].get(key) if auto else None
+        if saved is None and self.phone.flash_wait():
+            if not auto:
+                self.say(f"Подожди ещё {self.phone.flash_wait()} с — и можно мерить снова", BAD)
+            return
         self.save()
         self.syncing = True
         self.sync_btn.configure(state="disabled")
@@ -434,10 +457,38 @@ class App:
                 return
             offset, mics = result
             self.synced_this_session = True
-            self.say(f"✓ Готово: картинка приходит через {offset / 1000:.1f} с — "
+            if saved is not None:
+                self.say(f"✓ Поставил прошлую задержку {offset / 1000:.2f} с без замера. "
+                         "Если голос расходится с игрой — нажми «Синхронизировать голос»", OK)
+                return
+            self.settings["sync_offsets"][key] = offset
+            self.save()
+            self.say(f"✓ Готово: картинка приходит через {offset / 1000:.2f} с — "
                      f"микрофон ({', '.join(mics)}) задержан на столько же", OK)
 
-        self.background(lambda: measure_and_sync(self.phone.send_flash, pw, log=log), done)
+        if saved is not None:
+            self.background(lambda: apply_saved_sync(saved, pw), done)
+        else:
+            self.background(lambda: measure_and_sync(self.phone.send_flash, pw, log=log), done)
+
+    def on_tiktok(self):
+        self.save()
+        self.tiktok_btn.configure(state="disabled")
+        pw = self.password.get()
+
+        def done(active, err):
+            self.tiktok_btn.configure(state="normal")
+            if err:
+                self.say(err, BAD)
+            elif active:
+                self.tiktok_btn.configure(text="⏹ Выключить для TikTok")
+                self.say("✓ Камера включена. В TikTok LIVE Studio: Добавить источник → Камера → OBS Virtual Camera. "
+                         "Звук камера не передаёт — его добавь отдельно", OK)
+            else:
+                self.tiktok_btn.configure(text="🎵 Картинка в TikTok")
+                self.say("Виртуальная камера выключена")
+
+        self.background(lambda: toggle_virtual_camera(pw), done)
 
     def on_phone(self, event, info):
         if event == "error":

@@ -259,11 +259,11 @@ class StreamService : Service(), ConnectChecker {
     }
 
 
-    /** По команде с ПК: на 0,6 с делаем картинку стрима белой, чтобы ПК измерил задержку. На экране телефона не видно. */
+    /** По команде с ПК: на 0,3 с делаем картинку стрима чёрной, чтобы ПК измерил задержку. На экране телефона не видно. */
     private fun flash() {
         val s = stream ?: return
         if (covered || flashing) return
-        // Защита: замер — это 3 вспышки. Если команды идут чаще, что-то не так — не мигаем зрителям
+        // Защита: замер — это 2–3 затемнения. Если команды идут чаще, что-то не так — не мигаем зрителям
         val now = SystemClock.elapsedRealtime()
         if (now < flashBlockedUntil) return
         while (flashTimes.isNotEmpty() && now - flashTimes.first() > 20_000) flashTimes.removeFirst()
@@ -274,17 +274,17 @@ class StreamService : Service(), ConnectChecker {
         flashTimes.addLast(now)
         flashing = true
         runCatching {
-            val white = Bitmap.createBitmap(16, 9, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) }
+            val black = Bitmap.createBitmap(16, 9, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.BLACK) }
             val filter = ImageObjectFilterRender()
             s.getGlInterface().setFilter(filter)
-            filter.setImage(white)
+            filter.setImage(black)
             filter.setScale(100f, 100f)
         }
         main.postDelayed({
             flashing = false
             if (!covered) runCatching { stream?.getGlInterface()?.clearFilters() }
             updateCover()
-        }, 600)
+        }, 300)
     }
 
     private fun updateCover() {
